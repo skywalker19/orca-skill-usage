@@ -2,8 +2,9 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { emptyHistory, importHistory, listProjects, listSessionFiles, parseHistory, pickSession, projectLabel } from './history'
-import { countIn, projKey } from './usage'
+import { emptyHistory, HISTORY_VERSION, importHistory, listProjects, listSessionFiles, parseHistory, pickSession, projectLabel } from './history'
+import { projectSlug } from './inventory'
+import { add, countIn, projKey } from './usage'
 
 const ts = (): string => new Date().toISOString()
 const line = (o: unknown): string => `${JSON.stringify(o)}\n`
@@ -214,6 +215,38 @@ test('Codex: custom_tool_call counts, the duplicate event and the output do not'
   }
 })
 
+test('Orca Codex rollouts count successful command reads once and attribute them to the workspace project', async () => {
+  const h = await home()
+  try {
+    const dir = join(h, '.codex', 'sessions', '2026', '11', '09')
+    const worktree = join(h, 'worktrees', 'fix')
+    const project = join(h, 'projects', 'audio')
+    const path = join(worktree, '.agents', 'skills', 'audio-build', 'SKILL.md')
+    const makeItem = (id: string, type: string, exit_code = 0, source = 'unified_exec_startup') => line({ timestamp: ts(), type: 'event_msg', payload: {
+      type: 'item_completed', completed_at_ms: Date.now(), item: { type: 'CommandExecution', id, source, status: exit_code === 0 ? 'completed' : 'failed', exit_code,
+        command: ['/bin/zsh', '-c', `cat ${path}`], parsed_cmd: [{ type, path }], aggregated_output: '/elsewhere/skills/output/SKILL.md' }
+    } })
+    const header = line({ timestamp: ts(), type: 'session_meta', payload: { cwd: join(worktree, 'sub'), originator: 'orca_desktop' } })
+    const wrapper = line({ timestamp: ts(), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call-wrapper', name: 'exec', input: `tools.exec_command({cmd: 'cat ${path}'})` } })
+    const nestedCall = makeItem('call-nested-tool', 'read')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'rollout-orca.jsonl'), header + wrapper + nestedCall + makeItem('call-failed', 'read', 1) + makeItem('call-reference', 'search') + makeItem('call-manual', 'read', 0, 'user_shell'))
+    await writeFile(join(dir, 'rollout-copy.jsonl'), header + wrapper + nestedCall)
+    const available = await listSessionFiles(h, Date.now(), [{ path: worktree, project }])
+    const slug = projectSlug(project)
+    const state = emptyHistory()
+    await importHistory(state, h, Date.now(), 5000, (f) => f.dir === slug, available)
+    await importHistory(state, h, Date.now(), 5000, (f) => f.dir === slug, available)
+    assert.deepEqual(Object.keys(state.stats.skills), ['audio-build'])
+    assert.equal(countIn(state.stats.skills['audio-build'], null).auto, 1)
+    assert.equal(state.stats.skills['audio-build'].proj?.[projKey(slug)], 1)
+    assert.equal(available[0].label, 'audio')
+    assert.equal(pickSession(available, slug)?.agent, 'codex')
+  } finally {
+    await rm(h, { recursive: true, force: true })
+  }
+})
+
 test('a huge line without newline is skipped, later lines still count; slices keep exact offsets', async () => {
   const h = await home()
   try {
@@ -270,7 +303,7 @@ test('imports attribute calls to the project folder; an old stored format is imp
     assert.equal(state.stats.skills['shop-sync'].proj?.[projKey('-w-shop')], 3)
     assert.equal(state.stats.skills['shop-sync'].proj?.[projKey('-w-blog')], 1)
     assert.equal(state.stats.cmds['shop-sync'].proj?.[projKey('-w-shop')], 1)
-    assert.equal(state.v, 3)
+    assert.equal(state.v, HISTORY_VERSION)
   } finally {
     await rm(h, { recursive: true, force: true })
   }
@@ -278,15 +311,29 @@ test('imports attribute calls to the project folder; an old stored format is imp
 
 test('an old stored history is dropped but keeps its reset point; hostile data is cleaned', () => {
   const old = parseHistory({ v: 1, from: 1234, offsets: { a: 5 }, stats: {} })
-  assert.equal(old.v, 3)
+  assert.equal(old.v, HISTORY_VERSION)
   assert.equal(old.from, 1234)
   assert.deepEqual(Object.keys(old.offsets), [])
-  const ok = parseHistory({ v: 3, from: 9, offsets: { a: 5, b: 'x', c: -1 }, seen: ['abcdefghijklmnopqrst', 7], projects: { p: '/full/path/to/shop' }, stats: {} })
+  const ok = parseHistory({ v: HISTORY_VERSION, from: 9, offsets: { a: 5, b: 'x', c: -1 }, seen: ['abcdefghijklmnopqrst', 7], projects: { p: '/full/path/to/shop' }, stats: {} })
   assert.deepEqual({ ...ok.offsets }, { a: 5 })
   assert.deepEqual(ok.seen, ['ijklmnopqrst'])
   assert.equal(ok.projects.p, 'shop')
-  assert.equal(parseHistory(null).v, 3)
+  assert.equal(parseHistory(null).v, HISTORY_VERSION)
   assert.equal(parseHistory('x').from, 0)
+})
+
+test('version 3 re-imports the Codex cache without resetting Claude or counting old Codex counters again', () => {
+  const state = emptyHistory()
+  const now = Date.now()
+  add(state.stats, 'skills', 'shared', 'claude', now, 'auto', projKey('project'))
+  add(state.stats, 'skills', 'shared', 'codex', now)
+  add(state.stats, 'skills', 'older', 'codex', now)
+  const migrated = parseHistory({ ...state, v: 3, from: now - 1, offsets: { 'codex:rollout.jsonl': 55, 'claude:p/a.jsonl': 22 } })
+  assert.equal(migrated.from, now - 1)
+  assert.deepEqual({ ...migrated.offsets }, { 'claude:p/a.jsonl': 22 })
+  assert.equal(countIn(migrated.stats.skills.shared, null).auto, 1)
+  assert.equal(migrated.stats.skills.shared.proj?.[projKey('project')], 1)
+  assert.equal(migrated.stats.skills.older, undefined)
 })
 
 test('offsets of files that left the window are pruned', async () => {

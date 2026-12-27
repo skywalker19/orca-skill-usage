@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { parseFrontmatter, scanInventory, scanProjectNames } from './inventory'
+import { parseFrontmatter, projectRoots, projectSlug, scanInventory, scanProjectNames } from './inventory'
 
 async function home(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'skill-usage-'))
@@ -108,6 +108,41 @@ test('survives a SKILL.md that is a device, a huge file and broken JSON', async 
     const items = await scanInventory(h)
     assert.equal(items.find((i) => i.id === 'zero'), undefined)
     assert.equal(items.find((i) => i.id === 'huge') !== undefined, true)
+  } finally {
+    await rm(h, { recursive: true, force: true })
+  }
+})
+
+test('discovers Codex skills from local Orca projects and worktrees, ignoring remote roots and escaping symlinks', async () => {
+  const h = await home()
+  try {
+    const repo = join(h, 'repo')
+    const worktree = join(h, 'worktree')
+    const remote = join(h, 'remote')
+    const folder = join(h, 'folder')
+    const alias = join(h, 'alias')
+    await skill(join(repo, '.agents', 'skills'), 'shared', 'name: shared')
+    await skill(join(worktree, '.agents', 'skills'), 'shared', 'name: shared')
+    await skill(join(worktree, '.agents', 'skills'), 'worktree-only', 'name: worktree-only')
+    await skill(join(remote, '.agents', 'skills'), 'outside', 'name: outside')
+    await skill(join(folder, '.agents', 'skills'), 'folder-only', 'name: folder-only')
+    await symlink(repo, alias)
+    await symlink(join(remote, '.agents', 'skills', 'outside'), join(repo, '.agents', 'skills', 'escape'))
+    const roots = await projectRoots(h, [
+      { path: worktree, hostId: 'local', kind: 'worktree', projectId: 'repo' },
+      { path: alias, hostId: 'local', kind: 'worktree', projectId: 'repo' },
+      { path: remote, hostId: 'ssh:elsewhere', kind: 'worktree' },
+      { path: folder, hostId: null, kind: 'folder' },
+      { path: h, hostId: 'local', kind: 'folder' }
+    ], [{ id: 'repo', path: repo, hostId: 'local' }, { id: 'remote', path: remote, hostId: 'runtime:other' }])
+    assert.equal(roots.length, 3)
+    const items = await scanInventory(h, roots)
+    assert.deepEqual(items.map((i) => i.id).sort(), ['folder-only', 'shared', 'worktree-only'])
+    const shared = items.find((i) => i.id === 'shared')
+    assert.deepEqual(shared?.agents, ['codex'])
+    assert.deepEqual(shared?.projectSlugs, [projectSlug(await realpath(repo))])
+    assert.equal(shared?.dirs?.length, 2)
+    assert.equal(items.find((i) => i.id === 'worktree-only')?.source, 'project:repo')
   } finally {
     await rm(h, { recursive: true, force: true })
   }

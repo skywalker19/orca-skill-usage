@@ -2,7 +2,7 @@
 import { constants } from 'node:fs'
 import { open, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path'
 
 export type Item = {
   kind: 'skill' | 'mcp' | 'agent' | 'plugin' | 'memory'
@@ -17,6 +17,7 @@ export type Item = {
   agents: string[]
   /** Other projects that hold the same project-level entry. */
   also?: string[]
+  projectSlugs?: string[]
   /** Where it lives on disk (skill folder, agent file), real paths; the panel can open them. */
   dirs?: string[]
   note?: string
@@ -29,6 +30,49 @@ const MAX_JSON = 16 * 1024 * 1024
 const MAX_ITEMS = 400
 const MAX_NAME = 120
 const MAX_PROJECTS = 200
+
+export type ProjectRoot = { path: string; project: string }
+type WorkspaceRow = { path: string; projectId?: string | null; kind: string; hostId: string | null }
+type ProjectRow = { id: string; path: string; hostId: string | null }
+
+export const projectSlug = (path: string): string => path.replace(/[^a-zA-Z0-9]/g, '-')
+const inside = (root: string, path: string): boolean => path === root || path.startsWith(root + sep)
+
+/** Only local folders returned by Orca's workspace/project APIs are candidates for project skills. */
+export async function projectRoots(home: string, workspaces: WorkspaceRow[], projects: ProjectRow[]): Promise<ProjectRoot[]> {
+  const realHome = await realpath(home).catch(() => home)
+  const paths = new Map<string, string | null>()
+  async function localPath(path: string): Promise<string | null> {
+    if (!isAbsolute(path) || /^[/\\]{2}/.test(path) || path.includes('\0')) return null
+    path = normalize(path)
+    if (paths.has(path)) return paths.get(path) ?? null
+    const resolved = await realpath(path).catch(() => null)
+    const result = resolved !== null && resolved !== realHome && dirname(resolved) !== resolved && !/^[/\\]{2}/.test(resolved) ? resolved : null
+    paths.set(path, result)
+    return result
+  }
+  const roots = new Map<string, string>()
+  const byId = new Map<string, string>()
+  for (const row of projects.filter((p) => p.hostId === 'local').slice(0, MAX_PROJECTS)) {
+    const path = await localPath(row.path)
+    if (path === null) continue
+    byId.set(row.id, path)
+    roots.set(path, path)
+  }
+  for (const row of workspaces.filter((w) => w.hostId === 'local' || (w.hostId === null && w.kind === 'folder')).slice(0, MAX_PROJECTS)) {
+    const path = await localPath(row.path)
+    if (path === null || roots.has(path)) continue
+    roots.set(path, byId.get(row.projectId ?? '') ?? path)
+  }
+  return [...roots].map(([path, project]) => ({ path, project }))
+}
+
+export function projectForPath(path: string, roots: ProjectRoot[]): string {
+  path = normalize(path)
+  let closest: ProjectRoot | undefined
+  for (const root of roots) if (inside(root.path, path) && (closest === undefined || root.path.length > closest.path.length)) closest = root
+  return closest?.project ?? path
+}
 
 /** Rough estimate: 4 characters per token. */
 export const estimateTokens = (chars: number): number => Math.ceil(chars / 4)
@@ -81,12 +125,19 @@ async function names(dir: string): Promise<string[]> {
 }
 
 /** Skills in `root`; folders without SKILL.md are searched one level deeper (e.g. `synced`). */
-async function scanSkills(root: string, source: string, prefix: string, scope: Item['scope'] = 'global', depth = 0): Promise<Base[]> {
+async function scanSkills(root: string, source: string, prefix: string, scope: Item['scope'] = 'global', depth = 0, within?: string): Promise<Base[]> {
+  if (within !== undefined) {
+    const resolved = await realpath(root).catch(() => null)
+    if (resolved === null || !inside(within, resolved)) return []
+    root = resolved
+  }
   const out: Base[] = []
   for (const dir of await names(root)) {
-    const text = await read(join(root, dir, 'SKILL.md'))
-    if (text === null) {
-      if (depth === 0) out.push(...(await scanSkills(join(root, dir), source, prefix, scope, 1)))
+    const path = join(root, dir, 'SKILL.md')
+    const file = within === undefined ? path : await realpath(path).catch(() => null)
+    const text = file === null || (within !== undefined && !inside(within, file)) ? null : await read(file)
+    if (file === null || text === null) {
+      if (depth === 0) out.push(...(await scanSkills(join(root, dir), source, prefix, scope, 1, within)))
       continue
     }
     const fm = parseFrontmatter(text)
@@ -101,7 +152,7 @@ async function scanSkills(root: string, source: string, prefix: string, scope: I
       tokens: fm.manual ? 0 : estimateTokens(listed),
       manual: fm.manual,
       scope,
-      dirs: [await realpath(join(root, dir)).catch(() => join(root, dir))],
+      dirs: [within === undefined ? await realpath(join(root, dir)).catch(() => join(root, dir)) : dirname(file)],
       note: `content:${estimateTokens(text.length)}`
     })
   }
@@ -227,6 +278,7 @@ async function scanProjects(home: string): Promise<Base[]> {
   for (const path of paths) {
     const name = basename(path).slice(0, MAX_NAME)
     const source = `project:${name}`
+    const start = out.length
     out.push(...(await scanSkills(join(path, '.claude', 'skills'), source, '', 'project')))
     const memory = await read(join(path, 'CLAUDE.md'))
     if (memory !== null) {
@@ -235,6 +287,7 @@ async function scanProjects(home: string): Promise<Base[]> {
     for (const server of Object.keys(asRecord((await readJson(join(path, '.mcp.json'))).mcpServers)).slice(0, 50)) {
       out.push({ kind: 'mcp', id: server.slice(0, MAX_NAME), label: server.slice(0, MAX_NAME), source, tokens: null, manual: false, scope: 'project' })
     }
+    for (let i = start; i < out.length; i++) out[i].projectSlugs = [projectSlug(path)]
   }
   return out
 }
@@ -291,8 +344,8 @@ export async function scanProjectParents(home: string = homedir()): Promise<Reco
 // Skills that Orca installs itself (shared folder, linked into the AIs): shown as Orca's, not as the user's.
 const ORCA_SKILLS = new Set(['orchestration', 'orca-cli', 'orca-computer-use'])
 
-export async function scanInventory(home: string = homedir()): Promise<Item[]> {
-  const [claudeSkills, codexSkills, sharedSkills, claudeAgents, plugins, mcp, memory, projects, otherMcp, otherMemory] = await Promise.all([
+export async function scanInventory(home: string = homedir(), roots: ProjectRoot[] = []): Promise<Item[]> {
+  const [claudeSkills, codexSkills, sharedSkills, claudeAgents, plugins, mcp, memory, projects, otherMcp, otherMemory, projectSkills] = await Promise.all([
     scanSkills(join(home, '.claude', 'skills'), 'user', ''),
     // Other AIs keep skills in their own folders (same SKILL.md format).
     scanSkills(join(home, '.codex', 'skills'), 'codex', ''),
@@ -303,7 +356,11 @@ export async function scanInventory(home: string = homedir()): Promise<Item[]> {
     scanMemory(home),
     scanProjects(home),
     scanOtherMcp(home),
-    scanOtherMemory(home)
+    scanOtherMemory(home),
+    Promise.all(roots.map(async ({ path, project }) => {
+      const skills = await scanSkills(join(path, '.agents', 'skills'), `project:${basename(project).slice(0, MAX_NAME)}`, '', 'project', 0, path)
+      return skills.map((item) => ({ ...item, projectSlugs: [projectSlug(project)] }))
+    }))
   ])
   const all: Item[] = [
     ...tag(claudeSkills, ['claude']),
@@ -314,6 +371,7 @@ export async function scanInventory(home: string = homedir()): Promise<Item[]> {
     ...tag(mcp, ['claude']),
     ...tag(memory, ['claude']),
     ...tag(projects, ['claude']),
+    ...tag(projectSkills.flat(), ['codex']),
     ...otherMcp,
     ...otherMemory
   ]
@@ -327,9 +385,10 @@ export async function scanInventory(home: string = homedir()): Promise<Item[]> {
       for (const a of item.agents) if (!first.agents.includes(a)) first.agents.push(a)
       for (const d of item.dirs ?? []) if (!(first.dirs ?? []).includes(d) && (first.dirs?.length ?? 0) < 6) first.dirs = [...(first.dirs ?? []), d]
       // The same project-level entry in another project: remember where it also applies.
-      if (first.scope === 'project' && item.scope === 'project' && item.source !== first.source && (first.also?.length ?? 0) < 20) {
+      if (first.scope === 'project' && item.scope === 'project' && item.source !== first.source && !(first.also ?? []).includes(item.source) && (first.also?.length ?? 0) < 20) {
         first.also = [...(first.also ?? []), item.source]
       }
+      if (item.projectSlugs !== undefined) first.projectSlugs = [...new Set([...(first.projectSlugs ?? []), ...item.projectSlugs])]
     }
   }
   for (const item of byKey.values()) if (item.kind === 'skill' && item.scope === 'global' && ORCA_SKILLS.has(item.id)) item.source = 'orca'

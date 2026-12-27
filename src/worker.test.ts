@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
+import { projectSlug } from './inventory'
 
 const ts = (): string => new Date().toISOString()
 const line = (o: unknown): string => `${JSON.stringify(o)}\n`
@@ -99,6 +100,46 @@ test('demo mode shows made-up numbers only', async () => {
     assert.equal(text.includes('alpha'), false)
     assert.equal(text.includes(home), false)
     assert.equal(s.rows.some((r) => r.id === 'seo-audit'), true)
+    await worker.deactivate()
+  } finally {
+    delete process.env.SKILL_USAGE_HOME
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('background import joins an Orca workspace skill with Codex history in project and latest-session views', async () => {
+  const home = await setup()
+  try {
+    const project = join(await realpath(home), 'registered', 'audio')
+    const skill = join(project, '.agents', 'skills', 'audio-build', 'SKILL.md')
+    const sessions = join(home, '.codex', 'sessions', '2026', '12', '27')
+    await mkdir(join(skill, '..'), { recursive: true })
+    await writeFile(skill, '---\nname: audio-build\ndescription: Audio workspace skill\n---\n')
+    await mkdir(sessions, { recursive: true })
+    const rollout = line({ type: 'session_meta', payload: { originator: 'orca_desktop', cwd: project } }) + line({
+      timestamp: ts(), type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'native-command', source: 'unified_exec_startup', status: 'completed', exit_code: 0, parsed_cmd: [{ type: 'read', path: skill }] } }
+    })
+    await writeFile(join(sessions, 'rollout-audio.jsonl'), rollout)
+    const host = mockHost({ results: { 'workspace.list': { workspaces: [{ id: 'audio', kind: 'worktree', name: 'audio', branch: 'main', path: project, hostId: 'local' }], truncated: false } } })
+    const worker = await mountWorker(main, { host })
+    for (let i = 0; i < 40 && worker.posts.length === 0; i++) await new Promise((r) => setTimeout(r, 75))
+    assert.equal(worker.posts.some((p) => p.event === 'usage.changed'), true)
+    const all = await worker.request('usage.get', { range: 30, scope: 'all' })
+    const row = all.rows.find((r) => r.id === 'audio-build')
+    assert.equal(all.importing.done, true)
+    assert.equal(row?.installed, true)
+    assert.equal(row?.auto, 1)
+    assert.deepEqual(row?.usedIn, [{ label: 'audio', n: 1 }])
+    const scoped = await settled(worker, { range: 30, scope: projectSlug(project) })
+    assert.equal(scoped.rows.find((r) => r.id === 'audio-build')?.auto, 1)
+    const newest = await settled(worker, { range: 0, scope: projectSlug(project) })
+    assert.equal(newest.rows.find((r) => r.id === 'audio-build')?.auto, 1)
+    assert.deepEqual(newest.sessions, { claude: 0, codex: 1 })
+    await worker.hooks.fire('agent.tool.after', { agent: 'codex', workspaceId: 'audio', tool: 'read', input: { command: `cat ${skill}` }, callId: 'native-command' })
+    await worker.hooks.fire('agent.tool.after', { agent: 'claude', workspaceId: null, tool: 'Skill', input: { skill: 'alpha' }, callId: '-w-a-app-0' })
+    const refreshed = await worker.request('usage.get', { range: 30, scope: 'all' })
+    assert.equal(refreshed.rows.find((r) => r.id === 'audio-build')?.auto, 1)
+    assert.equal(refreshed.rows.find((r) => r.id === 'alpha')?.auto, 6)
     await worker.deactivate()
   } finally {
     delete process.env.SKILL_USAGE_HOME

@@ -6,7 +6,7 @@ import { realpathSync, statSync } from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { homedir } from 'node:os'
 import { emptyHistory, importHistory, listProjects, listSessionFiles, parseHistory, pickSession, type FileRef, type HistoryState, type Progress } from './history'
-import { scanInventory, scanProjectNames, scanProjectParents, type Item } from './inventory'
+import { projectForPath, projectRoots, projectSlug, scanInventory, scanProjectNames, scanProjectParents, type Item, type ProjectRoot } from './inventory'
 import { loadJson, saveJson } from './store'
 import { demoSnapshot } from './demo'
 import { mergeRows } from './merge'
@@ -15,9 +15,17 @@ import { add, classify, countIn, dayOf, emptyStats, mergeStats, parseStats, proj
 const HIST = 'hist'
 const LIVE = 'live'
 const SCAN_TTL = 60_000
+const IMPORT_INTERVAL = 60_000
 const DAY = 86_400_000
 const RANGES = [7, 30, 90]
 const SLICE_MS = 3000
+
+let stopBackground: (() => void) | undefined
+
+export function deactivate(): void {
+  stopBackground?.()
+  stopBackground = undefined
+}
 
 /** The panel is untrusted input: only known values get through. */
 function normalizeView(raw: unknown): View {
@@ -52,13 +60,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   let items: Item[] = []
   let projectNames: Record<string, string> = {}
   let projectParents: Record<string, string> = {}
+  let roots: ProjectRoot[] = []
   let scannedAt: number | null = null
+  let scanning: Promise<void> | null = null
+  let catalogAt: number | null = null
+  let readingCatalog: Promise<void> | null = null
   let hist: HistoryState | null = null
   let live: Stats | null = null
   let progress: Progress = { done: false, files: 0, total: 0 }
   let importing = false
   let lastImport = 0
   let importTimer: ReturnType<typeof setTimeout> | null = null
+  let importDue = 0
+  let stopped = false
   let signalTimer: ReturnType<typeof setTimeout> | null = null
   // Folder of the workspace that has focus in Orca; null = unknown, then the newest session decides.
   let focusedPath: string | null = null
@@ -68,12 +82,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     live = parseStats(await loadJson(orca.storage, LIVE))
   })
 
-  async function rescan(force: boolean): Promise<void> {
-    if (!force && scannedAt !== null && Date.now() - scannedAt < SCAN_TTL) return
+  function rescan(force: boolean): Promise<void> {
+    if (scanning !== null) return scanning
+    if (!force && scannedAt !== null && Date.now() - scannedAt < SCAN_TTL) return Promise.resolve()
+    scanning = refreshInventory().finally(() => { scanning = null })
+    return scanning
+  }
+
+  function refreshCatalog(force: boolean): Promise<void> {
+    if (readingCatalog !== null) return readingCatalog
+    if (!force && catalogAt !== null && Date.now() - catalogAt < SCAN_TTL) return Promise.resolve()
+    readingCatalog = (async () => {
+      const [workspaces, projects] = await Promise.allSettled([
+        orca.host.call('workspace.list'),
+        orca.host.has('project.list') ? orca.host.call('project.list') : undefined
+      ])
+      if (workspaces.status !== 'fulfilled' && (projects.status !== 'fulfilled' || projects.value === undefined)) return
+      const next = await projectRoots(homeDir(), workspaces.status === 'fulfilled' ? workspaces.value.workspaces : [], projects.status === 'fulfilled' ? projects.value?.projects ?? [] : [])
+      if (JSON.stringify(next) !== JSON.stringify(roots)) {
+        roots = next
+        filesAt = 0
+        clearScoped()
+      }
+      catalogAt = Date.now()
+    })().finally(() => { readingCatalog = null })
+    return readingCatalog
+  }
+
+  async function refreshInventory(): Promise<void> {
     try {
-      items = await scanInventory(homeDir())
-      projectNames = await scanProjectNames(homeDir())
-      projectParents = await scanProjectParents(homeDir())
+      await refreshCatalog(true)
+      const [inventory, names, parents] = await Promise.all([scanInventory(homeDir(), roots), scanProjectNames(homeDir()), scanProjectParents(homeDir())])
+      items = inventory
+      projectNames = names
+      projectParents = parents
       scannedAt = Date.now()
     } catch {
       orca.log('inventory scan failed')
@@ -82,7 +124,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** At most one small signal per second; the panel then asks for the data itself. */
   function signal(): void {
-    if (signalTimer !== null) return
+    if (stopped || signalTimer !== null) return
     signalTimer = setTimeout(() => {
       signalTimer = null
       orca.panels.post('usage.changed', {})
@@ -109,7 +151,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Live counters are small but arrive often: write them at most every 5 seconds. */
   let liveTimer: ReturnType<typeof setTimeout> | null = null
   function saveLiveSoon(): void {
-    if (liveTimer !== null) return
+    if (stopped || liveTimer !== null) return
     liveTimer = setTimeout(() => {
       liveTimer = null
       void enqueue(saveLive).catch(() => orca.log('could not save live counters'))
@@ -122,31 +164,42 @@ export default function activate(orca: OrcaWorkerApi): void {
     importing = true
     try {
       await ready
+      await refreshCatalog(false)
+      const available = await currentFiles()
       for (;;) {
         const state = hist
-        if (state === null) return
-        progress = await importHistory(state, homeDir(), Date.now(), SLICE_MS)
+        if (state === null || stopped) return
+        const prev = progress
+        progress = await importHistory(state, homeDir(), Date.now(), SLICE_MS, undefined, available)
         // The history is large: save only when something was read, every 15 seconds during the first import and at the end.
         if (progress.changed) dirty = true
         if (dirty && (progress.done || Date.now() - lastSave > 15_000)) await enqueue(saveHist)
-        signal()
+        if (progress.changed || !progress.done || !prev.done) signal()
         if (progress.done) break
       }
-    } catch (error) {
-      orca.log(`history import failed: ${error instanceof Error ? error.message.slice(0, 200) : 'unknown'}`)
+    } catch {
+      orca.log('history import failed')
       progress = { ...progress, done: true }
     } finally {
       importing = false
       lastImport = Date.now()
+      scheduleImport(IMPORT_INTERVAL)
     }
   }
 
   function scheduleImport(delay: number): void {
-    if (importTimer !== null) return
+    if (stopped) return
+    const due = Date.now() + delay
+    if (importTimer !== null) {
+      if (importDue <= due) return
+      clearTimeout(importTimer)
+    }
+    importDue = due
     importTimer = setTimeout(() => {
       importTimer = null
       void runImport()
     }, delay)
+    importTimer.unref()
   }
 
   // Project and session numbers are computed on demand from the session files and kept in memory only.
@@ -157,7 +210,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function currentFiles(): Promise<FileRef[]> {
     if (Date.now() - filesAt > 10_000) {
-      files = await listSessionFiles(homeDir(), Date.now())
+      files = await listSessionFiles(homeDir(), Date.now(), roots)
       filesAt = Date.now()
     }
     return files
@@ -188,8 +241,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       e.running = true
       void (async () => {
         try {
+          const available = await currentFiles()
           for (;;) {
-            e.progress = await importHistory(e.state, homeDir(), Date.now(), SLICE_MS, only)
+            e.progress = await importHistory(e.state, homeDir(), Date.now(), SLICE_MS, only, available)
             if (e.cancelled) break
             signal()
             if (e.progress.done) break
@@ -220,12 +274,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     // The registered folder wins: a session can cd into a sub folder, which would then show up as the name.
     // Null prototype: a folder named like an object method must not break the lookup.
     const names: Record<string, string> = Object.assign(Object.create(null), hist?.projects ?? {}, projectNames)
-    const focusedSlug = focusedPath === null ? null : focusedPath.replace(/[^a-zA-Z0-9]/g, '-')
-    const named = listProjects(all, names).map((p) => ({ ...p, base: p.slug === focusedSlug && focusedPath !== null ? basename(focusedPath).slice(0, 60) : p.label }))
+    const parents: Record<string, string> = Object.assign(Object.create(null), projectParents)
+    for (const f of all) {
+      if (f.label !== undefined) names[f.dir] ??= f.label
+      if (f.parent !== undefined) parents[f.dir] ??= f.parent
+    }
+    const registered = new Set<string>()
+    for (const { project } of roots) {
+      const slug = projectSlug(project)
+      registered.add(slug)
+      names[slug] = basename(project).slice(0, 60)
+      parents[slug] = basename(dirname(project)).slice(0, 60)
+    }
+    const focusedSlug = focusedPath === null ? null : projectSlug(projectForPath(focusedPath, roots))
+    const named = listProjects(all, names, [...registered]).map((p) => ({ ...p, base: p.label }))
     // Two projects with the same folder name get their parent folder (or a short mark) so the picker can tell them apart.
     const sameName = new Map<string, number>()
     for (const p of named) sameName.set(p.base, (sameName.get(p.base) ?? 0) + 1)
-    const projects = named.map((p) => ({ ...p, label: (sameName.get(p.base) ?? 0) > 1 ? (projectParents[p.slug] ? `${projectParents[p.slug]}/${p.base}` : `${p.base} #${projKey(p.slug).slice(0, 3)}`) : p.base }))
+    const projects = named.map((p) => ({ ...p, label: (sameName.get(p.base) ?? 0) > 1 ? (parents[p.slug] ? `${parents[p.slug]}/${p.base}` : `${p.base} #${projKey(p.slug).slice(0, 3)}`) : p.base }))
     // "Current" follows the focused workspace; without a match the project with the newest session counts.
     const focused = focusedSlug === null ? null : projects.find((p) => p.slug === focusedSlug) ?? null
     const current = focused ?? projects[0] ?? null
@@ -238,7 +304,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let importing = progress
     if (sessionFile !== null) {
       // The session file and the files of its subagents.
-      const e = scopedState(`session:${sessionFile.key}`, (f) => f.agent === 'claude' && f.dir === sessionFile.dir && f.session === sessionFile.session)
+      const e = scopedState(`session:${sessionFile.key}`, (f) => f.agent === sessionFile.agent && f.dir === sessionFile.dir && f.session === sessionFile.session)
       stats = e.state.stats
       importing = e.progress
     } else if (project !== null) {
@@ -251,8 +317,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     // Other projects' own skills do not apply here.
-    const base = project === null ? null : project.base
-    const shown = items.filter((i) => i.scope === 'global' || base === null || i.source === `project:${base}` || (i.also ?? []).includes(`project:${base}`))
+    const shown = items.filter((i) => i.scope === 'global' || project === null || i.projectSlugs?.includes(project.slug))
     const counted = Object.entries(stats.tools)
       .map(([name, e]) => {
         const c = countIn(e, since)
@@ -264,10 +329,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     // The total covers every tool, not just the twelve shown.
     const toolCalls = counted.reduce((n, t) => n + t.count, 0)
     // Sessions in the period: the always-loaded tokens are paid in each of them. A session counts by its last activity.
-    // Codex rollouts belong to no project, so with a project picked only Claude sessions are counted.
     const cutoff = since === null ? 0 : Date.parse(`${since}T00:00:00Z`)
-    const inPeriod = all.filter((f) => !f.sub && f.mtime >= cutoff && (project === null || (f.agent === 'claude' && f.dir === project.slug)))
-    const sessions = range === 0 ? { claude: sessionFile === null ? 0 : 1, codex: 0 } : { claude: inPeriod.filter((f) => f.agent === 'claude').length, codex: inPeriod.filter((f) => f.agent === 'codex').length }
+    const inPeriod = range === 0 ? (sessionFile === null ? [] : [sessionFile]) : all.filter((f) => !f.sub && f.mtime >= cutoff && (project === null || f.dir === project.slug))
+    const sessions = { claude: inPeriod.filter((f) => f.agent === 'claude').length, codex: inPeriod.filter((f) => f.agent === 'codex').length }
     const rowsOut = mergeRows(shown, stats, since)
     // Where an entry was used: all projects, in the chosen period, and only while the numbers cover all projects (so it never contradicts the badge). A project or a single session has no such list.
     const everywhere = mergeStats(hist?.stats ?? emptyStats(), live ?? emptyStats())
@@ -301,7 +365,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Looks up the folder of the focused workspace; the panel then reloads its numbers. */
   let focusSeq = 0
-  async function followFocus(context: { branch: string; displayName: string } | null): Promise<void> {
+  async function followFocus(context: { workspaceId?: string; branch: string; displayName: string } | null): Promise<void> {
     const seq = ++focusSeq
     let next: string | null = null
     if (context !== null) {
@@ -309,7 +373,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const { workspaces } = await orca.host.call('workspace.list')
         const sameName = workspaces.filter((w) => w.name === context.displayName)
         // The branch decides between workspaces of the same name; a lone name match is enough.
-        const hit = sameName.find((w) => (w.branch ?? '') === context.branch) ?? (sameName.length === 1 ? sameName[0] : undefined)
+        const hit = workspaces.find((w) => w.id === context.workspaceId) ?? sameName.find((w) => (w.branch ?? '') === context.branch) ?? (sameName.length === 1 ? sameName[0] : undefined)
         next = hit?.path ?? null
       } catch {
         // The host did not answer: keep what we know instead of forgetting the focus.
@@ -322,6 +386,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     signal()
   }
   orca.events.on('workspace.changed', (e) => followFocus(e.context))
+  orca.events.on('agent.status.changed', () => { scheduleImport(10_000) })
+  stopBackground = () => {
+    stopped = true
+    if (importTimer !== null) clearTimeout(importTimer)
+    if (signalTimer !== null) clearTimeout(signalTimer)
+    clearScoped()
+  }
+  scheduleImport(200)
 
   orca.hooks.on('agent.tool.after', (event) => {
     // Claude Code is read from its session files (they also hold typed commands), so live calls count only for other agents.
@@ -331,7 +403,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const call = classify(event.tool, event.input, event.agent)
     // Codex writes rollouts that the importer reads, so its skill reads are not counted live as well.
-    if (call === null || (call.bucket === 'skills' && /codex/i.test(event.agent))) return
+    if (call === null) return
+    if (call.bucket === 'skills' && /codex/i.test(event.agent)) {
+      scheduleImport(10_000)
+      return
+    }
     void enqueue(async () => {
       await ready
       if (live !== null) add(live, call.bucket, call.id, event.agent, Date.now())
@@ -345,7 +421,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('usage.get', (view: View) => {
     // Read new session lines in the background (first look, or when the last import is a minute old).
-    if (!importing && Date.now() - lastImport > 60_000) scheduleImport(200)
+    if (!importing && Date.now() - lastImport > IMPORT_INTERVAL) scheduleImport(200)
     return snapshot(normalizeView(view))
   })
   // Opens a folder of the inventory in the system's file manager. Only paths the scan found are accepted.
