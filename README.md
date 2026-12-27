@@ -78,8 +78,8 @@ Orca labels every plugin with a worker "Full access". Here is what this one does
 <details>
 <summary>How it works, develop</summary>
 
-- **History:** past sessions are read once (Claude Code `~/.claude/projects` including subagents, Codex `~/.codex/sessions`), then only new lines. Counters are kept per day for 100 days.
-- **Inventory:** skills and agents in `~/.claude`, `~/.codex` and `~/.agents`, enabled plugins, MCP server names (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`), `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and the `.claude/skills`, `CLAUDE.md` and `.mcp.json` of each project.
+- **History:** past sessions are read once (Claude Code `~/.claude/projects` including subagents, Codex `~/.codex/sessions`), then only new lines. For Orca's structured Codex rollouts, Skill Usage counts successful completed commands that Codex identifies as `SKILL.md` reads. This was verified with Orca 1.4.323 and Codex 0.180.0. The rollout's starting folder assigns the session to a project. Counters are kept per day for 100 days.
+- **Inventory:** skills and agents in `~/.claude`, `~/.codex` and `~/.agents`, enabled plugins, MCP server names (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`), `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and project-level `.claude/skills`, `CLAUDE.md` and `.mcp.json`. Local Orca workspaces and projects also contribute Codex skills from their `.agents/skills` directories.
 - **Live:** an `agent.tool.after` hook counts tool calls of other AIs; Claude Code is counted from its session files.
 - **Storage:** about 1 MB, stored in chunks because Orca limits a single value to 256 KiB.
 

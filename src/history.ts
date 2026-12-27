@@ -2,11 +2,12 @@
 // names, timestamps and ids; no prompt or answer text is kept. Incremental by byte offset.
 import { constants } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { add, classify, dayOf, emptyStats, KEEP_DAYS, parseStats, projKey, type Stats } from './usage'
+import { projectForPath, projectSlug, type ProjectRoot } from './inventory'
 
 /** Version of the stored format; an older one is imported again (the per-day AI split is new). */
-export const HISTORY_VERSION = 3
+export const HISTORY_VERSION = 4
 
 export type HistoryState = {
   /** Format version, see HISTORY_VERSION. */
@@ -30,8 +31,10 @@ const MAX_LINE = 8 * 1024 * 1024
 const MAX_SEEN = 20_000
 const MAX_OFFSETS = 20_000
 const MAX_FILES = 12_000
+const MAX_HEADER = 256 * 1024
 const COMMAND = /^\s*<command-name>\/?([^<\s]{1,120})<\/command-name>/
 const CODEX_CALL = /"type":"(?:function_call|custom_tool_call|local_shell_call)"/
+const SKILL_PATH = /(?:^|[\\/])skills[\\/]([A-Za-z0-9._-]{1,120})[\\/]SKILL\.md$/
 
 /** Calls are remembered by the last 12 characters of their id (collisions are negligible, storage stays small). */
 export const shortId = (id: string): string => id.slice(-12)
@@ -42,8 +45,12 @@ export type FileRef = {
   name: string
   /** Unique key: agent, project folder and path inside it (two projects may hold the same file name). */
   key: string
-  /** Claude project folder; empty for Codex. */
+  /** Project path encoded as a Claude project folder name, when known. */
   dir: string
+  label?: string
+  parent?: string
+  /** Orca's Codex app-server rollouts record the actual shell command as a completed item. */
+  structured?: boolean
   /** Session id (file name without extension, or the parent session of a subagent file). */
   session: string
   /** A subagent file (`<project>/<session>/subagents/*.jsonl`). */
@@ -51,6 +58,30 @@ export type FileRef = {
   size: number
   mtime: number
   agent: 'claude' | 'codex'
+}
+
+/** Only the first rollout record is needed for attribution and format selection. */
+async function codexMetadata(file: FileRef, roots: ProjectRoot[]): Promise<FileRef> {
+  let handle
+  try {
+    handle = await open(file.path, constants.O_RDONLY | constants.O_NONBLOCK)
+    if (!(await handle.stat()).isFile()) return file
+    const first = Buffer.alloc(Math.min(file.size, MAX_HEADER))
+    const { bytesRead } = await handle.read(first, 0, first.length, 0)
+    const end = first.subarray(0, bytesRead).indexOf(0x0a)
+    if (end < 0) return file
+    const { type, payload } = JSON.parse(first.toString('utf8', 0, end)) as { type?: string; payload?: { cwd?: string; originator?: string } }
+    if (type !== 'session_meta' || payload === undefined) return file
+    const structured = payload.originator === 'orca_desktop'
+    const cwd = payload.cwd
+    if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) return { ...file, structured }
+    const project = projectForPath(cwd, roots)
+    return { ...file, structured, dir: projectSlug(project), label: basename(project).slice(0, 60), parent: basename(dirname(project)).slice(0, 60) }
+  } catch {
+    return file
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
 }
 
 async function listDir(dir: string): Promise<string[]> {
@@ -71,7 +102,7 @@ async function ref(path: string, base: Pick<FileRef, 'name' | 'key' | 'dir' | 's
 }
 
 /** Recent session files, newest first: Claude sessions with their subagent files, and Codex rollouts (year/month/day folders). */
-export async function listSessionFiles(home: string, now: number): Promise<FileRef[]> {
+export async function listSessionFiles(home: string, now: number, roots: ProjectRoot[] = []): Promise<FileRef[]> {
   const oldest = now - KEEP_DAYS * 86_400_000
   const out: (FileRef | null)[] = []
   const claudeRoot = join(home, '.claude', 'projects')
@@ -100,7 +131,9 @@ export async function listSessionFiles(home: string, now: number): Promise<FileR
       }
     }
   }
-  return (out.filter(Boolean) as FileRef[]).sort((a, b) => b.mtime - a.mtime).slice(0, MAX_FILES)
+  const files = (out.filter(Boolean) as FileRef[]).sort((a, b) => b.mtime - a.mtime).slice(0, MAX_FILES)
+  for (let i = 0; i < files.length; i++) if (files[i].agent === 'codex') files[i] = await codexMetadata(files[i], roots)
+  return files
 }
 
 function textOf(content: unknown): string | null {
@@ -114,16 +147,52 @@ function textOf(content: unknown): string | null {
   return null
 }
 
+function countCodex(state: HistoryState, line: string, seen: Set<string>, dir: string, structured: boolean): void {
+  if (!line.includes('SKILL.md')) return
+  const project = dir === '' ? undefined : projKey(dir)
+  if (structured) {
+    if (!line.includes('"type":"item_completed"') || !line.includes('"type":"CommandExecution"')) return
+    const row = JSON.parse(line)
+    const payload = row.payload
+    const item = payload?.item
+    if (row.type !== 'event_msg' || payload?.type !== 'item_completed' || item?.type !== 'CommandExecution' || item.status !== 'completed' || item.exit_code !== 0) return
+    if (item.source !== 'unified_exec_startup' && item.source !== 'agent') return
+    const time = typeof payload.completed_at_ms === 'number' ? payload.completed_at_ms : Date.parse(row.timestamp)
+    if (!(time >= state.from) || !Array.isArray(item.parsed_cmd) || typeof item.id !== 'string' || item.id === '') return
+    const skills = new Set<string>()
+    for (const cmd of item.parsed_cmd) {
+      const skill = cmd?.type === 'read' && typeof cmd.path === 'string' ? SKILL_PATH.exec(cmd.path)?.[1] : undefined
+      if (skill !== undefined) skills.add(skill)
+    }
+    if (skills.size === 0 || !rememberCodex(seen, state, item.id)) return
+    for (const skill of skills) add(state.stats, 'skills', skill, 'codex', time, 'auto', project)
+    return
+  }
+  if (!line.includes('"type":"response_item"') || !CODEX_CALL.test(line)) return
+  const row = JSON.parse(line)
+  const payload = row.payload
+  if (row.type !== 'response_item' || !['function_call', 'custom_tool_call', 'local_shell_call'].includes(payload?.type)) return
+  const time = Date.parse(row.timestamp)
+  if (!(time >= state.from)) return
+  const input = payload.type === 'local_shell_call' ? payload.action : payload
+  const call = classify('shell', input, 'codex')
+  if (call?.bucket === 'skills' && rememberCodex(seen, state, payload.call_id)) add(state.stats, 'skills', call.id, 'codex', time, 'auto', project)
+}
+
+function rememberCodex(seen: Set<string>, state: HistoryState, raw: unknown): boolean {
+  if (typeof raw !== 'string' || raw === '') return true
+  const id = `c:${raw.slice(-10)}`
+  if (seen.has(id)) return false
+  seen.add(id)
+  state.seen.push(id)
+  return true
+}
+
 /** Handles one transcript line; never throws. */
-export function processLine(state: HistoryState, line: string, agent: FileRef['agent'], seen: Set<string>, dir = ''): void {
+export function processLine(state: HistoryState, line: string, agent: FileRef['agent'], seen: Set<string>, dir = '', structured = false): void {
   try {
     if (agent === 'codex') {
-      // Only the model's own tool call counts: not the session header, not the call's output, not the duplicate event.
-      if (!line.includes('SKILL.md') || !line.includes('"type":"response_item"') || !CODEX_CALL.test(line)) return
-      const ts = /^\{"timestamp":"([^"]+)"/.exec(line)?.[1]
-      const call = classify('shell', line.slice(0, 4000), 'codex')
-      const time = ts ? Date.parse(ts) : NaN
-      if (call?.bucket === 'skills' && time >= state.from) add(state.stats, 'skills', call.id, 'codex', time)
+      countCodex(state, line, seen, dir, structured)
       return
     }
     const isCommand = line.includes('<command-name>') && line.includes('"type":"user"')
@@ -206,8 +275,8 @@ async function readFrom(file: FileRef, start: number, onLine: (line: string) => 
 export type Progress = { done: boolean; files: number; total: number; /** New lines were read in this run, so the state has to be saved. */ changed?: boolean }
 
 /** Works through the files within `budgetMs`; call again until `done`. Mutates `state`. Oldest files first, so the newest ids are the ones kept for de-duplication. */
-export async function importHistory(state: HistoryState, home: string, now: number, budgetMs: number, only?: (f: FileRef) => boolean): Promise<Progress> {
-  const files = (await listSessionFiles(home, now)).filter((f) => only === undefined || only(f))
+export async function importHistory(state: HistoryState, home: string, now: number, budgetMs: number, only?: (f: FileRef) => boolean, available?: FileRef[]): Promise<Progress> {
+  const files = (available ?? await listSessionFiles(home, now)).filter((f) => only === undefined || only(f))
   const deadline = Date.now() + budgetMs
   const seen = new Set(state.seen)
   // Offsets used to be keyed by file name only: take such an old offset over once, then drop the old key.
@@ -221,7 +290,7 @@ export async function importHistory(state: HistoryState, home: string, now: numb
   for (const f of todo) {
     if (Date.now() > deadline) break
     try {
-      const r = await readFrom(f, offsetOf(f), (line) => processLine(state, line, f.agent, seen, f.dir), deadline)
+      const r = await readFrom(f, offsetOf(f), (line) => processLine(state, line, f.agent, seen, f.dir, f.structured), deadline)
       state.offsets[f.key] = r.offset
       if (!r.complete) break
     } catch {
@@ -242,13 +311,13 @@ export async function importHistory(state: HistoryState, home: string, now: numb
 
 /** The newest top-level transcript of a project: its current session. */
 export function pickSession(files: FileRef[], dir: string): FileRef | null {
-  return files.filter((f) => f.agent === 'claude' && f.dir === dir && !f.sub).sort((a, b) => b.mtime - a.mtime)[0] ?? null
+  return files.filter((f) => f.dir === dir && !f.sub).sort((a, b) => b.mtime - a.mtime)[0] ?? null
 }
 
 /** Projects by recent activity: folder name, label and last activity. */
-export function listProjects(files: FileRef[], names: Record<string, string>): { slug: string; label: string; last: number }[] {
-  const last = new Map<string, number>()
-  for (const f of files) if (f.agent === 'claude') last.set(f.dir, Math.max(last.get(f.dir) ?? 0, f.mtime))
+export function listProjects(files: FileRef[], names: Record<string, string>, registered: string[] = []): { slug: string; label: string; last: number }[] {
+  const last = new Map(registered.map((slug) => [slug, 0]))
+  for (const f of files) if (f.dir !== '') last.set(f.dir, Math.max(last.get(f.dir) ?? 0, f.mtime))
   return [...last]
     .map(([slug, l]) => ({ slug, label: projectLabel(slug, names[slug]), last: l }))
     .sort((a, b) => b.last - a.last)
@@ -260,16 +329,19 @@ export function projectLabel(slug: string, name?: string): string {
 }
 
 
-/** Reads stored history defensively; an older format is dropped (it lacks the project attribution) but the reset point stays. */
+/** Version 3 needs only its Codex rollouts re-imported. Claude counters and the reset point stay. */
 export function parseHistory(raw: unknown): HistoryState {
   const base = emptyHistory()
   if (typeof raw !== 'object' || raw === null) return base
   const r = raw as Record<string, unknown>
   const from = typeof r.from === 'number' && Number.isFinite(r.from) ? r.from : 0
-  if (r.v !== HISTORY_VERSION) return { ...base, from }
+  if (r.v !== HISTORY_VERSION && r.v !== 3) return { ...base, from }
+  const previous = r.v === 3
   const offsets: Record<string, number> = Object.create(null)
   if (typeof r.offsets === 'object' && r.offsets !== null) {
-    for (const [k, v] of Object.entries(r.offsets)) if (typeof v === 'number' && Number.isFinite(v) && v >= 0) offsets[k] = v
+    for (const [k, v] of Object.entries(r.offsets)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && (!previous || k.startsWith('claude:'))) offsets[k] = v
+    }
   }
   const seen = Array.isArray(r.seen) ? r.seen.filter((x): x is string => typeof x === 'string').map(shortId) : []
   const projects: Record<string, string> = Object.create(null)
@@ -277,5 +349,22 @@ export function parseHistory(raw: unknown): HistoryState {
     // Older versions stored whole paths; keep the project name only.
     for (const [k, v] of Object.entries(r.projects)) if (typeof v === 'string') projects[k] = basename(v).slice(0, 60)
   }
-  return { v: HISTORY_VERSION, offsets, seen, from, stats: parseStats(r.stats), projects }
+  const stats = parseStats(r.stats)
+  if (previous) {
+    for (const [id, entry] of Object.entries(stats.skills)) {
+      if (entry.by.codex === undefined) continue
+      delete entry.by.codex
+      for (const [day, agents] of Object.entries(entry.ag ?? {})) {
+        const counts = entry.days[day]
+        if (counts !== undefined) {
+          counts[0] = Math.max(0, counts[0] - (agents.codex ?? 0))
+          if (counts[0] === 0 && counts[1] === 0) delete entry.days[day]
+        }
+        delete agents.codex
+      }
+      if (Object.keys(entry.days).length === 0) delete stats.skills[id]
+      else if (entry.days[dayOf(entry.last) ?? ''] === undefined) entry.last = Date.parse(Object.keys(entry.days).sort().at(-1) ?? '')
+    }
+  }
+  return { v: HISTORY_VERSION, offsets, seen, from, stats, projects }
 }
